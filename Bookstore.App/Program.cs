@@ -1,144 +1,289 @@
 using Bookstore.Domain;
 using Bookstore.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using System.Net;
+using System.Text;
+using System.Text.Json;
 
-var builder = WebApplication.CreateBuilder(args);
+var configuration = new ConfigurationBuilder()
+    .SetBasePath(AppContext.BaseDirectory)
+    .AddJsonFile("appsettings.json", optional: false)
+    .AddEnvironmentVariables()
+    .Build();
 
-var connString = builder.Configuration.GetConnectionString("DefaultConnection");
+var connString = configuration.GetConnectionString("DefaultConnection");
 if (string.IsNullOrWhiteSpace(connString))
 {
     throw new InvalidOperationException("Connection string 'DefaultConnection' is empty.");
 }
 
-builder.Services.AddDbContext<BookstoreDbContext>(options => options.UseSqlServer(connString));
-builder.Services.AddEndpointsApiExplorer();
+var dbOptions = new DbContextOptionsBuilder<BookstoreDbContext>()
+    .UseSqlServer(connString)
+    .Options;
 
-var app = builder.Build();
-
-await using (var scope = app.Services.CreateAsyncScope())
+await using (var db = new BookstoreDbContext(dbOptions))
 {
-    var db = scope.ServiceProvider.GetRequiredService<BookstoreDbContext>();
     await db.Database.MigrateAsync();
 }
 
-app.MapGet("/", async (BookstoreDbContext db) =>
-{
-    var booksCount = await db.Books.CountAsync();
-    var genresCount = await db.Books.Select(x => x.Genre).Distinct().CountAsync();
-    var totalStock = await db.Books.SumAsync(x => (int?)x.StockQuantity) ?? 0;
+using var listener = new HttpListener();
+listener.Prefixes.Add("http://localhost:5000/");
+listener.Start();
 
-    return Results.Content(RenderLayout("Книгарня", RenderHomePage(booksCount, genresCount, totalStock)), "text/html; charset=utf-8");
-});
-
-app.MapGet("/api/books", async (
-    BookstoreDbContext db,
-    string? title,
-    string? author,
-    string? genre,
-    decimal? minPrice,
-    decimal? maxPrice,
-    bool? inStock) =>
-{
-    var query = db.Books.AsNoTracking().AsQueryable();
-
-    if (!string.IsNullOrWhiteSpace(title)) query = query.Where(x => x.Title.Contains(title));
-    if (!string.IsNullOrWhiteSpace(author)) query = query.Where(x => x.AuthorFullName.Contains(author));
-    if (!string.IsNullOrWhiteSpace(genre)) query = query.Where(x => x.Genre.Contains(genre));
-    if (minPrice is not null) query = query.Where(x => x.SalePrice >= minPrice);
-    if (maxPrice is not null) query = query.Where(x => x.SalePrice <= maxPrice);
-    if (inStock == true) query = query.Where(x => x.StockQuantity > 0);
-
-    var books = await query.OrderBy(x => x.Title).ToListAsync();
-    return Results.Ok(books.Select(ToResponse));
-});
-
-app.MapGet("/api/books/{id:int}", async (BookstoreDbContext db, int id) =>
-{
-    var book = await db.Books.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id);
-    return book is null ? Results.NotFound(new { message = "Книгу не знайдено." }) : Results.Ok(ToResponse(book));
-});
-
-app.MapPost("/api/books", async (BookstoreDbContext db, BookRequest request) =>
-{
-    var errors = ValidateBook(request);
-    if (errors.Count > 0) return Results.BadRequest(new { message = "Перевірте дані книги.", errors });
-
-    var book = request.ToBook();
-    db.Books.Add(book);
-    await db.SaveChangesAsync();
-
-    return Results.Created($"/api/books/{book.Id}", ToResponse(book));
-});
-
-app.MapPut("/api/books/{id:int}", async (BookstoreDbContext db, int id, BookRequest request) =>
-{
-    var errors = ValidateBook(request);
-    if (errors.Count > 0) return Results.BadRequest(new { message = "Перевірте дані книги.", errors });
-
-    var book = await db.Books.FirstOrDefaultAsync(x => x.Id == id);
-    if (book is null) return Results.NotFound(new { message = "Книгу не знайдено." });
-
-    book.Title = request.Title.Trim();
-    book.AuthorFullName = request.AuthorFullName.Trim();
-    book.PublisherName = request.PublisherName.Trim();
-    book.PageCount = request.PageCount;
-    book.Genre = request.Genre.Trim();
-    book.PublicationYear = request.PublicationYear;
-    book.CostPrice = request.CostPrice;
-    book.SalePrice = request.SalePrice;
-    book.StockQuantity = request.StockQuantity;
-    book.PreviousBookId = request.PreviousBookId;
-
-    await db.SaveChangesAsync();
-    return Results.Ok(ToResponse(book));
-});
-
-app.MapDelete("/api/books/{id:int}", async (BookstoreDbContext db, int id) =>
-{
-    var book = await db.Books.FirstOrDefaultAsync(x => x.Id == id);
-    if (book is null) return Results.NotFound(new { message = "Книгу не знайдено." });
-
-    db.Books.Remove(book);
-    await db.SaveChangesAsync();
-    return Results.Ok(new { message = "Книгу видалено.", id });
-});
-
-app.MapDelete("/api/books", async (BookstoreDbContext db) =>
-{
-    await db.BookPromotions.ExecuteDeleteAsync();
-    await db.Reservations.ExecuteDeleteAsync();
-    await db.WriteOffs.ExecuteDeleteAsync();
-    await db.Sales.ExecuteDeleteAsync();
-    await db.Books.ExecuteDeleteAsync();
-
-    return Results.Ok(new { message = "Усі книги та пов'язані записи видалено." });
-});
-
-app.MapGet("/api/books/stats", async (BookstoreDbContext db) =>
-{
-    var stats = new
-    {
-        totalBooks = await db.Books.CountAsync(),
-        totalStock = await db.Books.SumAsync(x => (int?)x.StockQuantity) ?? 0,
-        averagePrice = await db.Books.AverageAsync(x => (decimal?)x.SalePrice) ?? 0,
-        genres = await db.Books
-            .AsNoTracking()
-            .GroupBy(x => x.Genre)
-            .Select(x => new { name = x.Key, count = x.Count() })
-            .OrderByDescending(x => x.count)
-            .ToListAsync()
-    };
-
-    return Results.Ok(stats);
-});
-
-app.Urls.Add("http://localhost:5000");
-app.Urls.Add("https://localhost:5001");
 Console.WriteLine("HTTP сервер запущено: http://localhost:5000");
-Console.WriteLine("HTTPS сервер запущено: https://localhost:5001");
-Console.WriteLine("JSON API: https://localhost:5001/api/books");
+Console.WriteLine("JSON API: http://localhost:5000/api/books");
 
-await app.RunAsync();
+while (listener.IsListening)
+{
+    var context = await listener.GetContextAsync();
+    _ = Task.Run(() => HandleRequestAsync(context, dbOptions));
+}
+
+static async Task HandleRequestAsync(HttpListenerContext context, DbContextOptions<BookstoreDbContext> dbOptions)
+{
+    try
+    {
+        await using var db = new BookstoreDbContext(dbOptions);
+        var request = context.Request;
+        var path = NormalizePath(request.Url?.AbsolutePath);
+        var method = request.HttpMethod.ToUpperInvariant();
+
+        if (method == "GET" && path == "/")
+        {
+            var booksCount = await db.Books.CountAsync();
+            var genresCount = await db.Books.Select(x => x.Genre).Distinct().CountAsync();
+            var totalStock = await db.Books.SumAsync(x => (int?)x.StockQuantity) ?? 0;
+
+            await WriteHtmlAsync(context, RenderLayout("Книгарня", RenderHomePage(booksCount, genresCount, totalStock)));
+            return;
+        }
+
+        if (method == "GET" && path == "/api/books")
+        {
+            var query = db.Books.AsNoTracking().AsQueryable();
+            var title = request.QueryString["title"];
+            var author = request.QueryString["author"];
+            var genre = request.QueryString["genre"];
+            var minPrice = TryReadDecimal(request.QueryString["minPrice"]);
+            var maxPrice = TryReadDecimal(request.QueryString["maxPrice"]);
+            var inStock = TryReadBool(request.QueryString["inStock"]);
+
+            if (!string.IsNullOrWhiteSpace(title)) query = query.Where(x => x.Title.Contains(title));
+            if (!string.IsNullOrWhiteSpace(author)) query = query.Where(x => x.AuthorFullName.Contains(author));
+            if (!string.IsNullOrWhiteSpace(genre)) query = query.Where(x => x.Genre.Contains(genre));
+            if (minPrice is not null) query = query.Where(x => x.SalePrice >= minPrice);
+            if (maxPrice is not null) query = query.Where(x => x.SalePrice <= maxPrice);
+            if (inStock == true) query = query.Where(x => x.StockQuantity > 0);
+
+            var books = await query.OrderBy(x => x.Title).ToListAsync();
+            await WriteJsonAsync(context, books.Select(ToResponse));
+            return;
+        }
+
+        if (method == "GET" && path == "/api/books/stats")
+        {
+            var stats = new
+            {
+                totalBooks = await db.Books.CountAsync(),
+                totalStock = await db.Books.SumAsync(x => (int?)x.StockQuantity) ?? 0,
+                averagePrice = await db.Books.AverageAsync(x => (decimal?)x.SalePrice) ?? 0,
+                genres = await db.Books
+                    .AsNoTracking()
+                    .GroupBy(x => x.Genre)
+                    .Select(x => new { name = x.Key, count = x.Count() })
+                    .OrderByDescending(x => x.count)
+                    .ToListAsync()
+            };
+
+            await WriteJsonAsync(context, stats);
+            return;
+        }
+
+        if (method == "GET" && TryMatchBookId(path, out var getId))
+        {
+            var book = await db.Books.AsNoTracking().FirstOrDefaultAsync(x => x.Id == getId);
+            if (book is null)
+            {
+                await WriteJsonAsync(context, new { message = "Книгу не знайдено." }, HttpStatusCode.NotFound);
+                return;
+            }
+
+            await WriteJsonAsync(context, ToResponse(book));
+            return;
+        }
+
+        if (method == "POST" && path == "/api/books")
+        {
+            var requestBody = await ReadJsonBodyAsync<BookRequest>(context);
+            if (requestBody is null)
+            {
+                await WriteJsonAsync(context, new { message = "Некоректний JSON запит." }, HttpStatusCode.BadRequest);
+                return;
+            }
+
+            var errors = ValidateBook(requestBody);
+            await ValidatePreviousBookAsync(db, requestBody.PreviousBookId, null, errors);
+            if (errors.Count > 0)
+            {
+                await WriteJsonAsync(context, new { message = "Перевірте дані книги.", errors }, HttpStatusCode.BadRequest);
+                return;
+            }
+
+            var book = requestBody.ToBook();
+            db.Books.Add(book);
+            await db.SaveChangesAsync();
+
+            context.Response.Headers["Location"] = $"/api/books/{book.Id}";
+            await WriteJsonAsync(context, ToResponse(book), HttpStatusCode.Created);
+            return;
+        }
+
+        if (method == "PUT" && TryMatchBookId(path, out var updateId))
+        {
+            var requestBody = await ReadJsonBodyAsync<BookRequest>(context);
+            if (requestBody is null)
+            {
+                await WriteJsonAsync(context, new { message = "Некоректний JSON запит." }, HttpStatusCode.BadRequest);
+                return;
+            }
+
+            var errors = ValidateBook(requestBody);
+            await ValidatePreviousBookAsync(db, requestBody.PreviousBookId, updateId, errors);
+            if (errors.Count > 0)
+            {
+                await WriteJsonAsync(context, new { message = "Перевірте дані книги.", errors }, HttpStatusCode.BadRequest);
+                return;
+            }
+
+            var book = await db.Books.FirstOrDefaultAsync(x => x.Id == updateId);
+            if (book is null)
+            {
+                await WriteJsonAsync(context, new { message = "Книгу не знайдено." }, HttpStatusCode.NotFound);
+                return;
+            }
+
+            book.Title = requestBody.Title.Trim();
+            book.AuthorFullName = requestBody.AuthorFullName.Trim();
+            book.PublisherName = requestBody.PublisherName.Trim();
+            book.PageCount = requestBody.PageCount;
+            book.Genre = requestBody.Genre.Trim();
+            book.PublicationYear = requestBody.PublicationYear;
+            book.CostPrice = requestBody.CostPrice;
+            book.SalePrice = requestBody.SalePrice;
+            book.StockQuantity = requestBody.StockQuantity;
+            book.PreviousBookId = requestBody.PreviousBookId;
+
+            await db.SaveChangesAsync();
+            await WriteJsonAsync(context, ToResponse(book));
+            return;
+        }
+
+        if (method == "DELETE" && TryMatchBookId(path, out var deleteId))
+        {
+            var book = await db.Books.FirstOrDefaultAsync(x => x.Id == deleteId);
+            if (book is null)
+            {
+                await WriteJsonAsync(context, new { message = "Книгу не знайдено." }, HttpStatusCode.NotFound);
+                return;
+            }
+
+            db.Books.Remove(book);
+            await db.SaveChangesAsync();
+            await WriteJsonAsync(context, new { message = "Книгу видалено.", id = deleteId });
+            return;
+        }
+
+        if (method == "DELETE" && path == "/api/books")
+        {
+            await db.BookPromotions.ExecuteDeleteAsync();
+            await db.Reservations.ExecuteDeleteAsync();
+            await db.WriteOffs.ExecuteDeleteAsync();
+            await db.Sales.ExecuteDeleteAsync();
+            await db.Books.ExecuteDeleteAsync();
+
+            await WriteJsonAsync(context, new { message = "Усі книги та пов'язані записи видалено." });
+            return;
+        }
+
+        await WriteJsonAsync(context, new { message = "Маршрут не знайдено." }, HttpStatusCode.NotFound);
+    }
+    catch (Exception ex)
+    {
+        await WriteJsonAsync(context, new { message = "Внутрішня помилка сервера.", details = ex.Message }, HttpStatusCode.InternalServerError);
+    }
+}
+
+static string NormalizePath(string? path)
+{
+    if (string.IsNullOrWhiteSpace(path) || path == "/") return "/";
+    return path.TrimEnd('/');
+}
+
+static bool TryMatchBookId(string path, out int id)
+{
+    id = 0;
+    const string prefix = "/api/books/";
+    return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+        && int.TryParse(path[prefix.Length..], out id);
+}
+
+static decimal? TryReadDecimal(string? value) =>
+    decimal.TryParse(value, out var result) ? result : null;
+
+static bool? TryReadBool(string? value) =>
+    bool.TryParse(value, out var result) ? result : null;
+
+static async Task ValidatePreviousBookAsync(BookstoreDbContext db, int? previousBookId, int? currentBookId, List<string> errors)
+{
+    if (previousBookId is null) return;
+
+    if (currentBookId == previousBookId)
+    {
+        errors.Add("Попередня книга не може бути цією ж книгою.");
+        return;
+    }
+
+    var exists = await db.Books.AnyAsync(x => x.Id == previousBookId);
+    if (!exists) errors.Add($"Книги з ID {previousBookId} не існує.");
+}
+
+static async Task<T?> ReadJsonBodyAsync<T>(HttpListenerContext context)
+{
+    using var reader = new StreamReader(context.Request.InputStream, context.Request.ContentEncoding);
+    var json = await reader.ReadToEndAsync();
+    if (string.IsNullOrWhiteSpace(json)) return default;
+
+    return JsonSerializer.Deserialize<T>(json, new JsonSerializerOptions
+    {
+        PropertyNameCaseInsensitive = true
+    });
+}
+
+static async Task WriteHtmlAsync(HttpListenerContext context, string html, HttpStatusCode statusCode = HttpStatusCode.OK)
+{
+    var bytes = Encoding.UTF8.GetBytes(html);
+    context.Response.StatusCode = (int)statusCode;
+    context.Response.ContentType = "text/html; charset=utf-8";
+    context.Response.ContentLength64 = bytes.Length;
+    await context.Response.OutputStream.WriteAsync(bytes);
+    context.Response.Close();
+}
+
+static async Task WriteJsonAsync(HttpListenerContext context, object value, HttpStatusCode statusCode = HttpStatusCode.OK)
+{
+    var json = JsonSerializer.Serialize(value, new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    });
+    var bytes = Encoding.UTF8.GetBytes(json);
+
+    context.Response.StatusCode = (int)statusCode;
+    context.Response.ContentType = "application/json; charset=utf-8";
+    context.Response.ContentLength64 = bytes.Length;
+    await context.Response.OutputStream.WriteAsync(bytes);
+    context.Response.Close();
+}
 
 static BookResponse ToResponse(Book book) => new(
     book.Id,
