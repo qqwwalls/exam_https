@@ -1,0 +1,16 @@
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.rsuser
+
+# Build and runtime artifacts
+TestResults/
+*.nupkg
+*.snupkg
+
+# OS files
+.DS_Store
+Thumbs.db

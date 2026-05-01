@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Bookstore.App/Bookstore.App.csproj" />
+  <Project Path="Bookstore.Domain/Bookstore.Domain.csproj" />
+</Solution>
