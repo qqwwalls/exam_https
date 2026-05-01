@@ -133,8 +133,10 @@ app.MapGet("/api/books/stats", async (BookstoreDbContext db) =>
 });
 
 app.Urls.Add("http://localhost:5000");
+app.Urls.Add("https://localhost:5001");
 Console.WriteLine("HTTP сервер запущено: http://localhost:5000");
-Console.WriteLine("JSON API: http://localhost:5000/api/books");
+Console.WriteLine("HTTPS сервер запущено: https://localhost:5001");
+Console.WriteLine("JSON API: https://localhost:5001/api/books");
 
 await app.RunAsync();
 
